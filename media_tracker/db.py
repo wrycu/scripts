@@ -1,6 +1,9 @@
-"""SQLite persistence for Navidrome song ratings.
+"""SQLite persistence for prompts and ratings.
 
-One table, `ratings`, holds one row per completed play. A row starts as
+`media_prompts` holds one row per movie or show from Jellyfin, and is what stops
+us asking about the same thing twice.
+
+`ratings` is for Navidrome songs and holds one row per completed play. A row starts as
 `pending` when we send the Slack prompt and moves to `answered` once the button
 is clicked. Uses the stdlib sqlite3 module with a short-lived connection per
 operation, so it is safe across Flask's threaded request handling.
@@ -8,7 +11,7 @@ operation, so it is safe across Flask's threaded request handling.
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS ratings (
@@ -41,6 +44,14 @@ CREATE TABLE IF NOT EXISTS ratings (
 );
 CREATE INDEX IF NOT EXISTS idx_ratings_track
     ON ratings (navidrome_user, track_id);
+CREATE TABLE IF NOT EXISTS media_prompts (
+    media_type  TEXT NOT NULL,                         -- movie | tv
+    media_id    TEXT NOT NULL,                         -- TMDB id
+    prompted_at TEXT NOT NULL,                         -- '' if the prompt never got sent
+    rating      INTEGER,                               -- 1-5, the latest one
+    rated_at    TEXT,
+    PRIMARY KEY (media_type, media_id)
+);
 """
 
 # Columns mark_reaped may fill for a liked song. A fixed set, because the names
@@ -90,6 +101,50 @@ class Database:
             conn.commit()
         finally:
             conn.close()
+
+    def claim_media_prompt(self, media_type: str, media_id: str, *,
+                           prompt_window: timedelta, rating_window: timedelta) -> bool:
+        """Reserve the right to ask about a movie or show. False if we already
+        asked within `prompt_window`, or it was rated within `rating_window`.
+
+        A single statement, so of two simultaneous events only one can win.
+        """
+        now = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO media_prompts (media_type, media_id, prompted_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (media_type, media_id) DO UPDATE
+                SET prompted_at = excluded.prompted_at
+                WHERE prompted_at < ? AND (rated_at IS NULL OR rated_at < ?)
+                """,
+                (media_type, str(media_id), now.isoformat(),
+                 (now - prompt_window).isoformat(), (now - rating_window).isoformat()),
+            )
+            return cursor.rowcount == 1
+
+    def release_media_prompt(self, media_type: str, media_id: str) -> None:
+        """Undo a claim whose prompt could not be sent, so the next event asks."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE media_prompts SET prompted_at = ''"
+                " WHERE media_type = ? AND media_id = ?",
+                (media_type, str(media_id)),
+            )
+
+    def record_media_rating(self, media_type: str, media_id: str, rating: int) -> None:
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO media_prompts (media_type, media_id, prompted_at, rating, rated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (media_type, media_id) DO UPDATE
+                SET rating = excluded.rating, rated_at = excluded.rated_at
+                """,
+                (media_type, str(media_id), now, int(rating), now),
+            )
 
     def insert_pending(
         self,

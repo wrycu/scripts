@@ -3,6 +3,7 @@ from slack_sdk.socket_mode import SocketModeClient
 from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
 from slack_sdk.web import WebClient
+from datetime import timedelta
 import logging
 
 import helpers
@@ -12,6 +13,32 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
+
+# Don't ask again about something rated this recently.
+RATING_WINDOW = timedelta(days=90)
+# Nor about something we asked about this recently, answered or not: Jellyfin
+# reports one viewing more than once, and a binge would prompt per episode.
+PROMPT_WINDOW = timedelta(hours=12)
+
+
+def _rate_jellyfin(payload, media_id, media_type, rating):
+    """Save a rating, taking the buttons away first so it can't be clicked twice.
+    They come back if saving fails, so the rating can be retried."""
+    media_type = helpers.normalize_media_type(media_type)
+    try:
+        helpers.update_prompt(payload, f"Saving your {rating}/5...")
+    except Exception:
+        # Cosmetic; still save the rating.
+        logger.exception("failed to remove buttons from the prompt")
+    try:
+        helpers.rate_media(media_id, media_type, rating)
+    except Exception:
+        helpers.update_prompt(
+            payload, f"Sorry, I couldn't save your {rating}/5. Try again?", keep_buttons=True)
+        raise
+    navidrome.database().record_media_rating(media_type, media_id, rating)
+    helpers.update_prompt(
+        payload, f"You gave it {rating}/5. Thanks! I've saved your rating.")
 
 
 def _dispatch_action(value, payload):
@@ -30,13 +57,11 @@ def _dispatch_action(value, payload):
         navidrome.handle_rating(rating, event_id)
     elif source == "jellyfin":
         rating, media_id, media_type = parts[1], parts[2], parts[3]
-        helpers.rate_media(media_id, media_type, rating)
-        helpers.ack_rating(payload, rating)
+        _rate_jellyfin(payload, media_id, media_type, rating)
     elif source.isdigit():
         # Prompts sent before button values were namespaced: <rating>.<id>.<type>.
         rating, media_id, media_type = parts[0], parts[1], parts[2]
-        helpers.rate_media(media_id, media_type, rating)
-        helpers.ack_rating(payload, rating)
+        _rate_jellyfin(payload, media_id, media_type, rating)
     else:
         logger.warning("unroutable button value %r", value)
 
@@ -75,11 +100,21 @@ def capture_watch():
     if event_info is None:
         # Unfinished playback, or an episode/type we don't track.
         return Response("Ignored", 200)
-    helpers.query_user(
-        event_info['id'],
-        event_info['type'],
-        event_info['name'],
-    )
+    store = navidrome.database()
+    if not store.claim_media_prompt(event_info['type'], event_info['id'],
+                                    prompt_window=PROMPT_WINDOW,
+                                    rating_window=RATING_WINDOW):
+        logger.info("already asked about or rated %r; skipping", event_info['name'])
+        return Response("Skipped", 200)
+    try:
+        helpers.query_user(
+            event_info['id'],
+            event_info['type'],
+            event_info['name'],
+        )
+    except Exception:
+        store.release_media_prompt(event_info['type'], event_info['id'])
+        raise
     return Response("Ok", 200)
 
 

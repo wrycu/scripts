@@ -31,6 +31,17 @@ def slack_dm():
     )
     return client, response.data["channel"]["id"]
 
+
+# Jellyfin events that mean something was watched. One viewing can fire several:
+# Scrobble at 90%, then Stop at the end. Play, Pause, Progress etc. do not count.
+WATCHED_EVENTS = ("Stop", "Scrobble", "MarkPlayed")
+
+
+def normalize_media_type(media_type):
+    """YamTracker calls a show "tv". Buttons sent by older versions say "series"."""
+    return "tv" if media_type == "series" else media_type
+
+
 class YamTracker:
     def __init__(self, username, password, url):
         self.username = username
@@ -102,7 +113,11 @@ class YamTracker:
                 "Referer": f"{self.url}/"
             },
             #follow_redirects=True,
+            timeout=30,
         )
+        # Success is a redirect, which raise_for_status() would treat as an error.
+        if reply.is_error:
+            raise RuntimeError(f"YamTracker returned {reply.status_code} saving the rating")
 
 
 def rate_media(media_id, media_type, rating):
@@ -133,6 +148,9 @@ def setup_tracker(conf):
     tracker.rate_media(108545, "tv", 4)
 
 def extract_media_from_event(event_json):
+    if event_json['Event'] not in WATCHED_EVENTS:
+        print(f"Disregarding event of type {event_json['Event']}")
+        return
     if event_json['Event'] == 'Stop' and not event_json['Item']['UserData']['Played']:
         print(f"Disregarding non-finished playback event of type {event_json['Event']}")
         return
@@ -141,7 +159,7 @@ def extract_media_from_event(event_json):
         media_id = event_json['Item']['ProviderIds']['Tmdb']
         media_name = event_json['Item']['Name']
     elif "Series" in event_json.keys():
-        media_type = "series"
+        media_type = "tv"
         media_id = event_json['Series']['ProviderIds']['Tmdb']
         media_name = event_json['Series']['Name']
     else:
@@ -226,23 +244,25 @@ def query_user(media_id, media_type, media_name):
         ]
     )
 
-def ack_rating(payload, rating):
-    """Replace the rating prompt with a thank-you, removing its buttons so it
-    cannot be clicked again."""
-    client, _ = slack_dm()
-    question = payload["message"]["text"]
-    content = f"{question}\nYou gave it {rating}/5. Thanks! I've saved your rating."
+def update_prompt(payload, note, *, keep_buttons=False):
+    """Edit the clicked prompt in place: the original question plus `note`.
+    Its buttons are removed unless `keep_buttons` is set."""
+    client = WebClient(load_config().get("media_tracker", "slack_bot_user_oauth_token"))
+    content = f"{payload['message']['text']}\n{note}"
+    blocks = [
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": content
+            }
+        },
+    ]
+    if keep_buttons:
+        blocks += [b for b in payload["message"]["blocks"] if b["type"] == "actions"]
     client.chat_update(
         channel=payload["container"]["channel_id"],
         ts=payload["container"]["message_ts"],
         text=content,
-        blocks=[
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": content
-                }
-            },
-        ]
+        blocks=blocks,
     )
