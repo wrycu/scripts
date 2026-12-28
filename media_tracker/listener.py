@@ -33,6 +33,8 @@ def _rate_jellyfin(payload, media_id, media_type, rating):
     try:
         helpers.rate_media(media_id, media_type, rating)
     except Exception:
+        # Nothing was saved, so the next viewing may ask again.
+        navidrome.database().release_media_prompt(media_type, media_id)
         helpers.update_prompt(
             payload, f"Sorry, I couldn't save your {rating}/5. Try again?", keep_buttons=True)
         raise
