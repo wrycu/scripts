@@ -93,21 +93,51 @@ class YamTracker:
 
         print(reply.status_code)
 
+    def existing_entry(self, media_id, media_type):
+        """The id, status and notes of an entry YamTracker already has, or None.
+        Read from the edit form its web UI shows, as there is no API for this."""
+        reply = httpx.get(
+            f"{self.url}/track_modal/tmdb/{media_type}/{media_id}",
+            params={"return_url": "/"},
+            cookies=self.cookies,
+            timeout=30,
+        )
+        reply.raise_for_status()
+        soup = BeautifulSoup(reply.text, "html.parser")
+        instance_id = soup.find("input", {"name": "instance_id"}).get("value")
+        if not instance_id:
+            return None
+        return {
+            "instance_id": instance_id,
+            "status": soup.select_one("select[name=status] option[selected]")["value"],
+            "notes": soup.find("textarea", {"name": "notes"}).text.strip(),
+        }
+
     def rate_media(self, media_id, media_type, rating):
-        reply = httpx.post(
-            f"{self.url}/media_save",
-            data={
-                "csrfmiddlewaretoken": self.csrf_middleware_token,
-                "media_type": media_type,
-                "source": "tmdb",
-                "media_id": media_id,
-                "score": int(rating) * 2,
+        data = {
+            "csrfmiddlewaretoken": self.csrf_middleware_token,
+            "media_type": media_type,
+            "source": "tmdb",
+            "media_id": media_id,
+            "score": int(rating) * 2,
+            "notes": "rating submitted via Slack",
+        }
+        if media_type == "tv":
+            # A show can only be tracked once, so update it if it is there, leaving
+            # its status and notes alone. Never send "Completed" for a new one:
+            # that marks every episode as watched.
+            data["status"] = "In progress"
+            data.update(self.existing_entry(media_id, media_type) or {})
+        else:
+            data.update({
                 "repeats": 0,
                 "status": "Completed",
                 "start_date": str(datetime.today().date()),
                 "end_date": str(datetime.today().date()),
-                "notes": "rating submitted via Slack",
-            },
+            })
+        reply = httpx.post(
+            f"{self.url}/media_save",
+            data=data,
             cookies=self.cookies,
             headers={
                 "Referer": f"{self.url}/"
